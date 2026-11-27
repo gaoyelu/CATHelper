@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import copy
 import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -518,7 +517,8 @@ class SSEStreamProcessor:
         self._n_detect = n_detect
         self._resolver = resolver
         self._buffer = bytearray()
-        # chat 累积：choice_index -> list[entry]
+        # chat 累积：choice_index -> list[{"token": ..., "tps": [(token, logprob), ...]}]
+        # （轻量标量结构，strip 原位改写与检测数据天然解耦，替代 deepcopy）
         self._chat_acc: Dict[int, List[Dict[str, Any]]] = {}
         # completions 累积：choice_index -> {tokens, token_logprobs, top_logprobs}
         self._comp_acc: Dict[int, Dict[str, List[Any]]] = {}
@@ -634,9 +634,25 @@ class SSEStreamProcessor:
                     # latest-longest-wins 防御（累积式）
                     if acc and content and _entry_token(content[0]) == _entry_token(acc[0]) and len(content) > len(acc):
                         acc.clear()
-                    # 深拷贝：后续 strip 会原位改写 parsed 里的 entry/top_logprobs，
-                    # 必须与检测数据解耦，否则检测数据被客户端参数截断（回归）
-                    acc.extend(copy.deepcopy(e) for e in content if isinstance(e, dict))
+                    # 轻量标量累积：仅拷贝检测所需字段（token / per-tp (token, logprob)），
+                    # 不做 copy.deepcopy（64k×21 次/请求）——后续 strip 原位改写 parsed
+                    # 的 entry["token"]/["bytes"]/tp["token"]/["bytes"]，标量副本天然解耦。
+                    acc.extend(
+                        {
+                            "token": e.get("token"),
+                            "tps": [
+                                (tp.get("token"), tp.get("logprob"))
+                                for tp in (
+                                    e["top_logprobs"]
+                                    if isinstance(e.get("top_logprobs"), list)
+                                    else []
+                                )
+                                if isinstance(tp, dict)
+                            ],
+                        }
+                        for e in content
+                        if isinstance(e, dict)
+                    )
             else:
                 toks = lp.get("tokens")
                 tl = lp.get("token_logprobs")
@@ -723,17 +739,16 @@ class SSEStreamProcessor:
                 lp_list: List[List[float]] = []
                 tid_list: List[List[int]] = []
                 for entry in content:
-                    tps = entry.get("top_logprobs")
+                    # 轻量累积结构：{"token": ..., "tps": [(token, logprob), ...]}
+                    tps = entry.get("tps") if isinstance(entry, dict) else None
                     if not isinstance(tps, list):
                         tps = []
                     d: Dict[int, float] = {}
-                    for tp in tps:
-                        if not isinstance(tp, dict):
-                            continue
-                        tid = parse_token_id(tp.get("token"))
+                    for tok, lprob in tps:
+                        tid = parse_token_id(tok)
                         if tid >= 0:
                             try:
-                                d[tid] = float(tp.get("logprob"))
+                                d[tid] = float(lprob)
                             except (TypeError, ValueError):
                                 pass
                     lps, tids = _truncate_topk(d, self._n_detect)

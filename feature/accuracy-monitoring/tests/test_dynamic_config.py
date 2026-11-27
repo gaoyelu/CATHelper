@@ -99,7 +99,7 @@ async def test_post_update_valid():
     sent = await _drive(mw, "POST", "/anomaly/config", body=body)
     assert sent[0]["status"] == 200
     resp = json.loads(sent[1]["body"])
-    assert resp == {"monitor_rate": 0.3}
+    assert resp == {"monitor_rate": 0.3, "capture": "unchanged"}
     assert mw._monitor_rate == 0.3
     # gauge 也更新
     text = mw.metrics.render_metrics().decode()
@@ -149,7 +149,9 @@ async def test_post_missing_field():
     body = json.dumps({}).encode()
     sent = await _drive(mw, "POST", "/anomaly/config", body=body)
     assert sent[0]["status"] == 400
-    assert json.loads(sent[1]["body"])["error"] == "missing 'monitor_rate' field"
+    assert json.loads(sent[1]["body"])["error"] == (
+        "missing 'monitor_rate' or 'capture_enabled' field"
+    )
     assert mw._monitor_rate == 0.5
 
 

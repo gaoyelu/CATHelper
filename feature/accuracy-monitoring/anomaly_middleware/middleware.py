@@ -17,6 +17,7 @@ import numpy as np
 
 from .env import PluginConfig, resolve_config_path
 from .anomaly_store import AnomalyStore
+from . import capture as _capture
 from .detector_runner import DetectorRunner, schedule_detection
 from .extractor import (
     OriginalParams,
@@ -70,6 +71,8 @@ class RequestContext:
     will_detect: bool
     top_logprobs: int
     prompt: Any = None
+    # capture（Phase-1/2）engine request_id（"chatcmpl-/cmpl-<hex>"）；None=未注册
+    capture_key: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -112,8 +115,13 @@ def _make_replay_receive(
     return receive
 
 
-def _patch_scope_content_length(scope: dict, length: int) -> dict:
-    """浅拷贝 scope + 拷贝 headers，改写/补 content-length。"""
+def _patch_scope(scope: dict, length: int, request_id: Optional[str] = None) -> dict:
+    """浅拷贝 scope + 拷贝 headers，改写/补 content-length；可选注入 X-Request-Id。
+
+    X-Request-Id 为 capture（Phase-1/2）的跨进程关联通道：vLLM `_base_request_id`
+    优先读取该头（engine/serving.py:1082），engine request_id = f"chatcmpl-{hex}"，
+    与 sink 注册键一致。仅本进程内存中的 scope 副本，不回传客户端。
+    """
     new_scope = dict(scope)
     new_headers = [list(h) for h in scope.get("headers", [])]
     cl = str(length).encode("latin-1")
@@ -125,8 +133,14 @@ def _patch_scope_content_length(scope: dict, length: int) -> dict:
             break
     if not found:
         new_headers.append([b"content-length", cl])
+    if request_id is not None:
+        new_headers.append([b"x-request-id", request_id.encode("latin-1")])
     new_scope["headers"] = new_headers
     return new_scope
+
+
+# 兼容别名（既有测试/调用方使用）
+_patch_scope_content_length = _patch_scope
 
 
 def _is_chat_path(path: str) -> bool:
@@ -165,6 +179,9 @@ class ResponseInterceptor:
         self._choice_texts: List[Any] = []
         self._choice_text_tokenids: List[List[int]] = []
         self._choice_reasoning_contents: List[Any] = []
+        # capture（Phase-1/2）：非空时检测数据来自进程内 sink（响应不含 logprobs）
+        self._captured_choices: List[Any] = []
+        self._response_has_logprobs = False
 
     async def __call__(self, message: dict) -> None:
         t = message.get("type")
@@ -246,6 +263,13 @@ class ResponseInterceptor:
         choices = data.get("choices")
         if isinstance(choices, list):
             self._choice_texts = []
+            # capture 判定（在 extract 之前）：响应是否携带 logprobs 内容。
+            # capture 生效（Class A return None）→ 无；客户端自带 logprobs（Class B）
+            # 或 capture 未生效/降级 → 有。据此分流检测数据来源。
+            self._response_has_logprobs = any(
+                isinstance(c, dict) and c.get("logprobs") is not None
+                for c in choices
+            )
             for c in choices:
                 if not isinstance(c, dict):
                     self._choice_texts.append(None)
@@ -290,7 +314,12 @@ class ResponseInterceptor:
         return list(self._choice_texts)
 
     def get_choice_text_tokenids(self) -> List[List[int]]:
-        """per-choice 实际生成 token_id 序列（非流式取 _choice_text_tokenids；流式取 SSE 累积）。"""
+        """per-choice 实际生成 token_id 序列（非流式取 _choice_text_tokenids；流式取 SSE 累积）。
+
+        capture 生效时来自 sink 逐步记录的 sampled token id（与响应逐位对齐）。
+        """
+        if self._captured_choices:
+            return [list(c.sampled_ids) for c in self._captured_choices]
         if self._is_streaming:
             return self._sse.get_choice_text_tokenids() if self._sse is not None else []
         return list(self._choice_text_tokenids)
@@ -327,6 +356,20 @@ class ResponseInterceptor:
         ):
             return
         self._detection_scheduled = True
+        # capture 统一取数（design Phase-1）：仅"客户端未请求 logprobs（Class A）且
+        # 响应不含 logprobs"（capture 生效）时从进程内 sink 取；pop 失败 → miss
+        # 计数 + 活性自检。Class B（客户端自带）响应必有 logprobs，绝不取 sink。
+        if (
+            self._ctx.capture_key is not None
+            and not bool(self._ctx.orig.logprobs)
+            and _capture.state.status == _capture.ENABLED
+            and not self._response_has_logprobs
+        ):
+            cap = _capture.pop_detection_inputs(
+                self._ctx.capture_key, metrics=self._metrics
+            )
+            if cap:
+                self._captured_choices = list(cap)
         try:
             logprobs_list, token_ids_list = self._get_detection_inputs()
         except Exception as exc:
@@ -357,8 +400,20 @@ class ResponseInterceptor:
     def _get_detection_inputs(
         self,
     ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        if self._captured_choices:
+            return (
+                [c.logprobs for c in self._captured_choices],
+                [c.token_ids for c in self._captured_choices],
+            )
         if self._is_streaming:
-            return self._sse.get_detection_data()
+            lp_all, tid_all = (
+                self._sse.get_detection_data() if self._sse is not None else ([], [])
+            )
+            # 流式在此判定响应是否携带 logprobs（capture pop 的前置条件）
+            self._response_has_logprobs = self._response_has_logprobs or any(
+                len(r) > 0 for r in tid_all
+            )
+            return lp_all, tid_all
         logprobs_all = [r[0] for r in self._detection_results]
         token_ids_all = [r[1] for r in self._detection_results]
         return logprobs_all, token_ids_all
@@ -434,6 +489,13 @@ class AnomalyMiddleware:
             vocab_size=self._vocab_size,
         )
 
+        # ⑧ capture（Phase-1/2 数据下沉）——fail-safe：任何失败仅关闭 capture，
+        # 不影响检测功能（旧 JSON 路径全程保留）。
+        try:
+            _capture.install(metrics=self.metrics)
+        except Exception as exc:  # pragma: no cover - install 内部已兜底
+            logger.warning("capture install 异常（不影响检测功能）: %s", exc)
+
     async def __call__(self, scope: dict, receive, send) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
@@ -494,8 +556,23 @@ class AnomalyMiddleware:
             else None
         )
         new_body = inject_params(body, is_chat, self.config.top_logprobs)
-        new_scope = _patch_scope_content_length(scope, len(new_body))
         request_id = uuid.uuid4().hex
+        # capture 注册 + X-Request-Id 注入（engine request_id 与注册键一致）
+        capture_key: Optional[str] = None
+        if _capture.state.status == _capture.ENABLED:
+            engine_key = ("chatcmpl-" if is_chat else "cmpl-") + request_id
+            _capture.on_request_intercepted(
+                engine_key,
+                client_logprobs=bool(orig.logprobs),
+                n=orig.n,
+                n_detect=self.config.top_logprobs,
+            )
+            if _capture.state.status == _capture.ENABLED:
+                capture_key = engine_key
+        new_scope = _patch_scope(
+            scope, len(new_body),
+            request_id=request_id if capture_key is not None else None,
+        )
         model = body.get("model") if isinstance(body, dict) else "unknown"
         ctx = RequestContext(
             orig=orig,
@@ -505,6 +582,7 @@ class AnomalyMiddleware:
             will_detect=True,
             top_logprobs=self.config.top_logprobs,
             prompt=prompt,
+            capture_key=capture_key,
         )
         replay = _make_replay_receive(receive, new_body)
         interceptor = ResponseInterceptor(
@@ -620,24 +698,45 @@ class AnomalyMiddleware:
         if not isinstance(data, dict):
             await self._send_json(send, 400, {"error": "body must be a JSON object"})
             return
-        if "monitor_rate" not in data:
-            await self._send_json(send, 400, {"error": "missing 'monitor_rate' field"})
-            return
-        value = data["monitor_rate"]
-        try:
-            rate = float(value)
-        except (TypeError, ValueError):
-            await self._send_json(send, 400, {"error": "monitor_rate must be a number"})
-            return
-        if not (0.0 <= rate <= 1.0):
+        has_rate = "monitor_rate" in data
+        has_capture = "capture_enabled" in data
+        if not has_rate and not has_capture:
             await self._send_json(send, 400, {
-                "error": f"monitor_rate must be 0.0-1.0, got: {rate}"
+                "error": "missing 'monitor_rate' or 'capture_enabled' field"
             })
             return
-        self._monitor_rate = rate
-        self.metrics.set_monitor_rate(rate)
-        logger.info("monitor_rate 已更新: %s", rate)
-        await self._send_json(send, 200, {"monitor_rate": rate})
+        rate = None
+        if has_rate:
+            value = data["monitor_rate"]
+            try:
+                rate = float(value)
+            except (TypeError, ValueError):
+                await self._send_json(send, 400, {"error": "monitor_rate must be a number"})
+                return
+            if not (0.0 <= rate <= 1.0):
+                await self._send_json(send, 400, {
+                    "error": f"monitor_rate must be 0.0-1.0, got: {rate}"
+                })
+                return
+            self._monitor_rate = rate
+            self.metrics.set_monitor_rate(rate)
+            logger.info("monitor_rate 已更新: %s", rate)
+        # capture 热关闭/重开（design §5.3 回退通道，不重启服务）
+        capture_state = "unchanged"
+        if has_capture:
+            want = bool(data["capture_enabled"])
+            if not want and _capture.state.status == _capture.ENABLED:
+                _capture.degrade("operator hot-disable via /anomaly/config",
+                                 metrics=self.metrics)
+                capture_state = "disabled"
+            elif want and _capture.state.status != _capture.ENABLED:
+                _capture.install(metrics=self.metrics)
+                capture_state = "enabled" if _capture.state.status == _capture.ENABLED \
+                    else "install-failed"
+        out = {"capture": capture_state}
+        if rate is not None:
+            out["monitor_rate"] = rate
+        await self._send_json(send, 200, out)
 
     def shutdown(self) -> None:
         for t in list(self._pending_tasks):
@@ -645,3 +744,4 @@ class AnomalyMiddleware:
         self._pending_tasks.clear()
         if self._runner is not None:
             self._runner.shutdown()
+        _capture.shutdown()

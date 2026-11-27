@@ -105,6 +105,41 @@ class Metrics:
             "当前异常监控概率（运行时可通过 POST /anomaly/config 更新）",
             registry=self.registry,
         )
+        # capture（Phase-1/2 数据下沉）观测：路径状态 / 无数据 miss / 降级次数
+        self.capture_active = Gauge(
+            "vllm_anomaly_capture_active",
+            "capture 数据下沉路径是否启用（1=启用, 0=禁用/降级）",
+            registry=self.registry,
+        )
+        self.capture_data_miss_total = Counter(
+            "vllm_anomaly_capture_data_miss_total",
+            "注册请求终态未捕获到数据次数（调用链断裂/异常）",
+            registry=self.registry,
+        )
+        self.capture_degraded_total = Counter(
+            "vllm_anomaly_capture_degraded_total",
+            "capture 自动降级/关闭次数",
+            registry=self.registry,
+        )
+
+    def set_capture_active(self, active: bool) -> None:
+        try:
+            self.capture_active.set(1 if active else 0)
+        except Exception:
+            pass
+
+    def record_capture_miss(self) -> None:
+        try:
+            self.capture_data_miss_total.inc()
+        except Exception:
+            pass
+
+    def record_capture_degraded(self) -> None:
+        try:
+            self.capture_degraded_total.inc()
+            self.capture_active.set(0)
+        except Exception:
+            pass
 
     def record_detection(
         self,

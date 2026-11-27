@@ -63,6 +63,12 @@ vllm serve <model> --middleware anomaly_middleware.AnomalyMiddleware
 | `VLLM_ANOMALY_METRICS_PATH` | `/anomaly/metrics` | 指标端点路径 |
 | `VLLM_ANOMALY_TOKENIZER_MODEL` | None | 显式指定模型绝对路径 |
 | `VLLM_ANOMALY_SAVE_PATH` | None | 异常详细数据保存到本地，如需开启，请配置保存的路径。默认不开启 |
+| `VLLM_ANOMALY_CAPTURE` | `auto` | 数据下沉捕获（Phase-1/2 性能优化，`design_logprobs_perf.md`）：`auto`=vLLM 版本 ∈ 已验证清单时开启，否则关闭走旧 JSON 路径；`on`=强制开启；`off`=关闭（回退通道）。运行期可经 `POST /anomaly/config` 传 `{"capture_enabled": false}` 热关闭 |
+| `VLLM_ANOMALY_CAPTURE_SKIP_DETOKENIZE` | `on` | （仅 capture 开启时有效）跳过 vLLM 内部逐 token 反解码（Phase-2），中间件路径的文本恢复走本地 tokenizer，不影响输出 |
+
+数据下沉开启时：检测数据从 vLLM 内部容器直接捕获（响应不再携带大体积 logprobs），
+可观测指标 `vllm_anomaly_capture_active`（路径状态）、`vllm_anomaly_capture_data_miss_total`
+（捕获缺失，持续增长说明调用链断裂）、`vllm_anomaly_capture_degraded_total`（自动降级次数）。
 
 #### 配置方式
 
